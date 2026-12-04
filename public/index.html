@@ -16,7 +16,7 @@
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 1.65rem; font-weight: 600; }
     #status { color: #aec1be; margin: 0; }
-    #position { margin: .65rem 0 0; color: #aec1be; font-variant-numeric: tabular-nums; }
+    #position, #generation-stats { margin: .65rem 0 0; color: #aec1be; font-variant-numeric: tabular-nums; }
     .controls { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }
     button {
       font: inherit;
@@ -60,11 +60,13 @@
       <img id="frame" alt="Current simulation frame showing agents and barriers" hidden>
     </div>
     <p id="position" hidden></p>
+    <p id="generation-stats" hidden></p>
   </main>
   <script>
     const display = document.querySelector('#frame');
     const connectionStatus = document.querySelector('#status');
     const position = document.querySelector('#position');
+    const generationStats = document.querySelector('#generation-stats');
     const buttons = document.querySelectorAll('[data-action]');
     const startButton = document.querySelector('[data-action="start"]');
     const errorMessage = document.querySelector('#control-error');
@@ -139,6 +141,13 @@
       const response = await fetch('/frames/status.json', { cache: 'no-store' });
       if (!response.ok) return;
       const status = await response.json();
+      const stats = status.generationStats;
+      generationStats.hidden = !stats;
+      if (stats) {
+        const text = `Completed generation ${stats.generation} · Genetic diversity ${stats.geneticDiversity.toFixed(3)}`
+          + ` · Average genome length ${stats.averageGenomeLength.toFixed(2)} genes`;
+        if (generationStats.textContent !== text) generationStats.textContent = text;
+      }
       if (status.frame && status.frame.url !== shownFrameUrl) {
         const next = new Image();
         next.src = status.frame.url;
