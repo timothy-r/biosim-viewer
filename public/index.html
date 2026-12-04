@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BioSim4 Live</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #131719;
+      color: #e8efee;
+      font: 1rem/1.5 system-ui, sans-serif;
+    }
+    body { margin: 0; }
+    main { width: min(100% - 2rem, 60rem); margin: 2rem auto; }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 1.65rem; font-weight: 600; }
+    #status { color: #aec1be; margin: 0; }
+    .viewport {
+      display: grid;
+      place-items: center;
+      min-height: 14rem;
+      margin-top: 1rem;
+      border-radius: .5rem;
+      overflow: hidden;
+      background: #202729;
+      border: 1px solid #344245;
+    }
+    img { display: block; width: 100%; height: auto; }
+    img[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>BioSim4 Live</h1>
+      <p id="status" role="status">Waiting for the simulation</p>
+    </header>
+    <div class="viewport">
+      <img id="frame" alt="Current simulation frame showing agents and barriers" hidden>
+    </div>
+  </main>
+  <script>
+    const display = document.querySelector('#frame');
+    const connectionStatus = document.querySelector('#status');
+    let displayedUrl;
+
+    async function refresh() {
+      let nextUrl;
+      let delay = 80;
+      try {
+        const response = await fetch('/frames/latest.jpg', { cache: 'no-store' });
+        if (!response.ok) throw new Error('Frame unavailable');
+        nextUrl = URL.createObjectURL(await response.blob());
+        const next = new Image();
+        next.src = nextUrl;
+        await next.decode();
+        display.src = nextUrl;
+        display.hidden = false;
+        if (displayedUrl) URL.revokeObjectURL(displayedUrl);
+        displayedUrl = nextUrl;
+        nextUrl = undefined;
+        connectionStatus.textContent = 'Latest frame';
+      } catch {
+        connectionStatus.textContent = displayedUrl ? 'Waiting for the next frame' : 'Waiting for the simulation';
+        delay = 500;
+      } finally {
+        if (nextUrl) URL.revokeObjectURL(nextUrl);
+        setTimeout(refresh, delay);
+      }
+    }
+
+    refresh();
+  </script>
+</body>
+</html>
