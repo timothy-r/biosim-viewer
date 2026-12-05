@@ -16,6 +16,20 @@
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 1.65rem; font-weight: 600; }
     #status { color: #aec1be; margin: 0; }
+    #position, #generation-stats { margin: .65rem 0 0; color: #aec1be; font-variant-numeric: tabular-nums; }
+    .controls { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }
+    button {
+      font: inherit;
+      padding: .4rem 1rem;
+      border: 1px solid #52686b;
+      border-radius: .35rem;
+      background: #283437;
+      color: inherit;
+      cursor: pointer;
+    }
+    button:enabled:hover { background: #394b4f; }
+    button:disabled { opacity: .45; cursor: default; }
+    #control-error { color: #ffb8ab; }
     .viewport {
       display: grid;
       place-items: center;
@@ -36,37 +50,135 @@
       <h1>BioSim4 Live</h1>
       <p id="status" role="status">Waiting for the simulation</p>
     </header>
+    <div class="controls" role="group" aria-label="Simulation controls">
+      <button type="button" data-action="start" disabled>Start</button>
+      <button type="button" data-action="pause" disabled>Pause</button>
+      <button type="button" data-action="restart" disabled>Restart</button>
+    </div>
+    <p id="control-error" role="alert" hidden></p>
     <div class="viewport">
       <img id="frame" alt="Current simulation frame showing agents and barriers" hidden>
     </div>
+    <p id="position" hidden></p>
+    <p id="generation-stats" hidden></p>
   </main>
   <script>
     const display = document.querySelector('#frame');
     const connectionStatus = document.querySelector('#status');
-    let displayedUrl;
+    const position = document.querySelector('#position');
+    const generationStats = document.querySelector('#generation-stats');
+    const buttons = document.querySelectorAll('[data-action]');
+    const startButton = document.querySelector('[data-action="start"]');
+    const errorMessage = document.querySelector('#control-error');
+    const staleAfterMs = 3000;
+    const endpoint = '/api/simulation';
+    const availableActions = {
+      idle: ['start'],
+      running: ['pause', 'restart'],
+      paused: ['start', 'restart'],
+      finished: ['start', 'restart'],
+      failed: ['start', 'restart'],
+    };
+    let state;
+    let pending = false;
+    let controlVersion = 0;
+    let shownFrameUrl;
+
+    function setStatus(label) {
+      if (connectionStatus.textContent !== label) connectionStatus.textContent = label;
+    }
+
+    function updateControls() {
+      const actions = availableActions[state] ?? [];
+      startButton.textContent = state === 'paused' ? 'Resume' : 'Start';
+      for (const button of buttons) {
+        button.disabled = pending || !actions.includes(button.dataset.action);
+      }
+    }
+
+    function updateStatus(frameStatus) {
+      if (state === 'running') {
+        if (!frameStatus?.frame) setStatus('Waiting for the first frame');
+        else if (Date.now() - Date.parse(frameStatus.updatedAt) > staleAfterMs) setStatus('No new frames');
+        else setStatus('Live');
+        return;
+      }
+      setStatus({
+        idle: 'Ready to start',
+        paused: 'Paused',
+        finished: 'Finished',
+        failed: 'Simulation failed',
+      }[state] ?? 'Simulation controls unavailable');
+    }
+
+    async function sendAction(action) {
+      pending = true;
+      ++controlVersion;
+      errorMessage.hidden = true;
+      updateControls();
+      try {
+        const response = await fetch(`${endpoint}/${action}`, {
+          method: 'POST',
+          headers: { 'X-BioSim-Control': '1' },
+        });
+        if (!response.ok) throw new Error('Control request failed');
+        ({ state } = await response.json());
+        updateStatus();
+      } catch {
+        errorMessage.textContent = 'Could not send the simulation command. Try again.';
+        errorMessage.hidden = false;
+      } finally {
+        pending = false;
+        updateControls();
+      }
+    }
+
+    for (const button of buttons) {
+      button.addEventListener('click', () => sendAction(button.dataset.action));
+    }
+
+    async function refreshFrame() {
+      const response = await fetch('/frames/status.json', { cache: 'no-store' });
+      if (!response.ok) return;
+      const status = await response.json();
+      const stats = status.generationStats;
+      generationStats.hidden = !stats;
+      if (stats) {
+        const text = `Completed generation ${stats.generation} · Genetic diversity ${stats.geneticDiversity.toFixed(3)}`
+          + ` · Average genome length ${stats.averageGenomeLength.toFixed(2)} genes`;
+        if (generationStats.textContent !== text) generationStats.textContent = text;
+      }
+      if (status.frame && status.frame.url !== shownFrameUrl) {
+        const next = new Image();
+        next.src = status.frame.url;
+        await next.decode();
+        display.src = next.src;
+        display.hidden = false;
+        position.textContent = `Generation ${status.frame.generation} · Step ${status.frame.step}`;
+        position.hidden = false;
+        shownFrameUrl = status.frame.url;
+      }
+      return status;
+    }
 
     async function refresh() {
-      let nextUrl;
-      let delay = 80;
+      const version = controlVersion;
       try {
-        const response = await fetch('/frames/latest.jpg', { cache: 'no-store' });
-        if (!response.ok) throw new Error('Frame unavailable');
-        nextUrl = URL.createObjectURL(await response.blob());
-        const next = new Image();
-        next.src = nextUrl;
-        await next.decode();
-        display.src = nextUrl;
-        display.hidden = false;
-        if (displayedUrl) URL.revokeObjectURL(displayedUrl);
-        displayedUrl = nextUrl;
-        nextUrl = undefined;
-        connectionStatus.textContent = 'Latest frame';
-      } catch {
-        connectionStatus.textContent = displayedUrl ? 'Waiting for the next frame' : 'Waiting for the simulation';
-        delay = 500;
+        if (!pending) {
+          try {
+            const response = await fetch(endpoint, { cache: 'no-store' });
+            if (!response.ok) throw new Error('Controls unavailable');
+            const control = await response.json();
+            if (version === controlVersion) state = control.state;
+          } catch {
+            if (version === controlVersion) state = undefined;
+          }
+          updateControls();
+        }
+        const frameStatus = await refreshFrame().catch(() => undefined);
+        if (!pending && version === controlVersion) updateStatus(frameStatus);
       } finally {
-        if (nextUrl) URL.revokeObjectURL(nextUrl);
-        setTimeout(refresh, delay);
+        setTimeout(refresh, state === 'running' || pending ? 80 : 500);
       }
     }
 
