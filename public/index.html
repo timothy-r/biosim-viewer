@@ -16,6 +16,37 @@
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 1.65rem; font-weight: 600; }
     #status { color: #aec1be; margin: 0; }
+    #position, #generation-stats { margin: .65rem 0 0; color: #aec1be; font-variant-numeric: tabular-nums; }
+    .controls { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }
+    button {
+      font: inherit;
+      padding: .4rem 1rem;
+      border: 1px solid #52686b;
+      border-radius: .35rem;
+      background: #283437;
+      color: inherit;
+      cursor: pointer;
+    }
+    button:enabled:hover { background: #394b4f; }
+    button:disabled { opacity: .45; cursor: default; }
+    #control-error { color: #ffb8ab; }
+    .settings { margin-top: 1.4rem; }
+    .settings fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+    .settings legend { font-weight: 600; padding: 0; margin-bottom: .55rem; }
+    .settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; }
+    .settings label { display: grid; gap: .25rem; }
+    .settings input {
+      font: inherit;
+      color: inherit;
+      background: #202729;
+      border: 1px solid #52686b;
+      border-radius: .35rem;
+      padding: .35rem .5rem;
+      width: 100%;
+      box-sizing: border-box;
+    }
+    .settings button { margin-top: .75rem; }
+    #settings-status { color: #aec1be; margin: .5rem 0 0; min-height: 1.5em; }
     .viewport {
       display: grid;
       place-items: center;
@@ -36,37 +67,255 @@
       <h1>BioSim4 Live</h1>
       <p id="status" role="status">Waiting for the simulation</p>
     </header>
+    <div class="controls" role="group" aria-label="Simulation controls">
+      <button type="button" data-action="start" disabled>Start</button>
+      <button type="button" data-action="pause" disabled>Pause</button>
+      <button type="button" data-action="step" disabled>Step once</button>
+      <button type="button" data-action="stop" disabled>Stop</button>
+      <button type="button" data-action="restart" disabled>Restart</button>
+    </div>
+    <p id="control-error" role="alert" hidden></p>
     <div class="viewport">
       <img id="frame" alt="Current simulation frame showing agents and barriers" hidden>
     </div>
+    <p id="position" hidden></p>
+    <p id="generation-stats" hidden></p>
+    <form class="settings" id="altruism-settings">
+      <fieldset disabled>
+        <legend>Altruism settings</legend>
+        <div class="settings-fields">
+          <label>First kin generation
+            <input name="firstKinGeneration" type="number" min="1" max="4294967295" step="1" required>
+          </label>
+          <label>Minimum genome similarity
+            <input name="similarityThreshold" type="number" min="0" max="1" step="any" required>
+          </label>
+          <label>Passes per sacrifice
+            <input name="passesPerSacrifice" type="number" min="1" max="65535" step="1" required>
+          </label>
+        </div>
+        <button type="submit" disabled>Apply settings</button>
+      </fieldset>
+      <p id="settings-status" role="status"></p>
+    </form>
   </main>
   <script>
     const display = document.querySelector('#frame');
     const connectionStatus = document.querySelector('#status');
-    let displayedUrl;
+    const position = document.querySelector('#position');
+    const generationStats = document.querySelector('#generation-stats');
+    const buttons = document.querySelectorAll('[data-action]');
+    const startButton = document.querySelector('[data-action="start"]');
+    const errorMessage = document.querySelector('#control-error');
+    const settingsForm = document.querySelector('#altruism-settings');
+    const settingsFieldset = settingsForm.querySelector('fieldset');
+    const settingsButton = settingsForm.querySelector('button');
+    const settingsStatus = document.querySelector('#settings-status');
+    const settingsInputs = settingsForm.querySelectorAll('input');
+    const editedSettings = new Set();
+    const staleAfterMs = 3000;
+    const endpoint = '/api/simulation';
+    const availableActions = {
+      idle: ['start'],
+      running: ['pause', 'stop', 'restart'],
+      paused: ['start', 'step', 'stop', 'restart'],
+      stopped: ['start', 'restart'],
+      finished: ['start', 'restart'],
+      failed: ['start', 'restart'],
+    };
+    let state;
+    let pending = false;
+    let pendingCommand;
+    let controlVersion = 0;
+    let shownFrameUrl;
+    let frameStatus;
+    let settingsChange;
+    let settingsError;
+    let submittedSettings;
+
+    function setStatus(label) {
+      if (connectionStatus.textContent !== label) connectionStatus.textContent = label;
+    }
+
+    function updateControls() {
+      const actions = availableActions[state] ?? [];
+      startButton.textContent = state === 'paused' ? 'Resume' : 'Start';
+      for (const button of buttons) {
+        button.disabled = pending || Boolean(pendingCommand) || !actions.includes(button.dataset.action);
+      }
+      updateSettingsForm();
+    }
+
+    function readControl(control) {
+      state = control.state;
+      pendingCommand = control.pendingCommand;
+      settingsChange = control.settingsChange;
+      settingsError = control.settingsError;
+      if (control.restartError) {
+        errorMessage.textContent = control.restartError;
+        errorMessage.hidden = false;
+      }
+      if (pendingCommand !== 'settings') submittedSettings = undefined;
+    }
+
+    function updateSettingsForm() {
+      const current = frameStatus?.altruismSettings;
+      const active = state === 'running' || state === 'paused';
+      const change = settingsChange?.runId === frameStatus?.runId ? settingsChange : undefined;
+      const awaitingStep = change && current && current.revision < change.revision;
+      settingsFieldset.disabled = !active || !current || pending || Boolean(pendingCommand) || Boolean(awaitingStep);
+      settingsButton.disabled = editedSettings.size === 0;
+      if (current) {
+        const values = {...current, ...(awaitingStep ? change.changes : submittedSettings)};
+        for (const input of settingsInputs) {
+          if (!editedSettings.has(input.name) && input.valueAsNumber !== values[input.name]) {
+            input.value = values[input.name];
+          }
+        }
+      }
+
+      let note = settingsError ?? '';
+      if (!note && pendingCommand === 'settings') {
+        note = 'Waiting for BioSim to schedule the change…';
+      } else if (!note && change && current) {
+        const { generation, step } = change.effectiveAt;
+        const position = `generation ${generation}, step ${step}`;
+        if (awaitingStep) {
+          note = active ? `Scheduled for ${position}.` : 'The run ended before the settings took effect.';
+        } else {
+          note = `Applied at ${position}.`;
+        }
+      }
+      if (settingsStatus.textContent !== note) settingsStatus.textContent = note;
+    }
+
+    function updateStatus(frameStatus) {
+      if (pendingCommand === 'restart') {
+        setStatus('Restarting…');
+        return;
+      }
+      if (pendingCommand) {
+        if (pendingCommand === 'stop' || pendingCommand === 'step') {
+          setStatus(pendingCommand === 'stop' ? 'Stopping…' : 'Stepping…');
+          return;
+        }
+      }
+      if (state === 'running') {
+        if (!frameStatus?.frame) setStatus('Waiting for the first frame');
+        else if (Date.now() - Date.parse(frameStatus.updatedAt) > staleAfterMs) setStatus('No new frames');
+        else setStatus('Live');
+        return;
+      }
+      setStatus({
+        idle: 'Ready to start',
+        paused: 'Paused',
+        stopped: 'Stopped',
+        finished: 'Finished',
+        failed: 'Simulation failed',
+      }[state] ?? 'Simulation controls unavailable');
+    }
+
+    async function sendAction(action, body) {
+      pending = true;
+      ++controlVersion;
+      errorMessage.hidden = true;
+      updateControls();
+      try {
+        const response = await fetch(`${endpoint}/${action}`, {
+          method: 'POST',
+          headers: { 'X-BioSim-Control': '1', ...(body && { 'Content-Type': 'application/json' }) },
+          body: body && JSON.stringify(body),
+        });
+        if (!response.ok) throw new Error('Control request failed');
+        const control = await response.json();
+        readControl(control);
+        if (action === 'settings' && !settingsError) editedSettings.clear();
+        if (action === 'step' || action === 'stop' || action === 'settings') {
+          await refreshFrame(controlVersion).catch(() => undefined);
+        }
+        updateStatus(frameStatus);
+      } catch {
+        errorMessage.textContent = 'Could not send the simulation command. Try again.';
+        errorMessage.hidden = false;
+      } finally {
+        pending = false;
+        updateControls();
+      }
+    }
+
+    for (const button of buttons) {
+      button.addEventListener('click', () => sendAction(button.dataset.action));
+    }
+    for (const input of settingsInputs) {
+      input.addEventListener('input', () => {
+        editedSettings.add(input.name);
+        updateSettingsForm();
+      });
+    }
+    settingsForm.addEventListener('submit', event => {
+      event.preventDefault();
+      if (settingsFieldset.disabled || !frameStatus?.runId || editedSettings.size === 0) return;
+      submittedSettings = Object.fromEntries([...settingsInputs]
+        .filter(input => editedSettings.has(input.name))
+        .map(input => [input.name, input.valueAsNumber]));
+      sendAction('settings', {runId: frameStatus.runId, altruism: submittedSettings});
+    });
+
+    async function refreshFrame(version) {
+      const response = await fetch('/frames/status.json', { cache: 'no-store' });
+      if (!response.ok) return;
+      const status = await response.json();
+      if (version !== controlVersion) return;
+      if (frameStatus?.runId !== status.runId) editedSettings.clear();
+      frameStatus = status;
+      const stats = status.generationStats;
+      generationStats.hidden = !stats;
+      if (stats) {
+        const text = `Completed generation ${stats.generation} · Genetic diversity ${stats.geneticDiversity.toFixed(3)}`
+          + ` · Average genome length ${stats.averageGenomeLength.toFixed(2)} genes`;
+        if (generationStats.textContent !== text) generationStats.textContent = text;
+      }
+      if (status.frame && status.frame.url !== shownFrameUrl) {
+        const next = new Image();
+        next.src = status.frame.url;
+        await next.decode();
+        if (version !== controlVersion) return;
+        display.src = next.src;
+        display.hidden = false;
+        position.textContent = `Generation ${status.frame.generation} · Step ${status.frame.step}`;
+        position.hidden = false;
+        shownFrameUrl = status.frame.url;
+      }
+      return status;
+    }
 
     async function refresh() {
-      let nextUrl;
-      let delay = 80;
+      const version = controlVersion;
       try {
-        const response = await fetch('/frames/latest.jpg', { cache: 'no-store' });
-        if (!response.ok) throw new Error('Frame unavailable');
-        nextUrl = URL.createObjectURL(await response.blob());
-        const next = new Image();
-        next.src = nextUrl;
-        await next.decode();
-        display.src = nextUrl;
-        display.hidden = false;
-        if (displayedUrl) URL.revokeObjectURL(displayedUrl);
-        displayedUrl = nextUrl;
-        nextUrl = undefined;
-        connectionStatus.textContent = 'Latest frame';
-      } catch {
-        connectionStatus.textContent = displayedUrl ? 'Waiting for the next frame' : 'Waiting for the simulation';
-        delay = 500;
+        if (!pending) {
+          try {
+            const response = await fetch(endpoint, { cache: 'no-store' });
+            if (!response.ok) throw new Error('Controls unavailable');
+            const control = await response.json();
+            if (version === controlVersion) {
+              readControl(control);
+            }
+          } catch {
+            if (version === controlVersion) {
+              state = undefined;
+              pendingCommand = undefined;
+            }
+          }
+        }
+        if (!pending && version === controlVersion) {
+          await refreshFrame(version).catch(() => undefined);
+          if (!pending && version === controlVersion) {
+            updateControls();
+            updateStatus(frameStatus);
+          }
+        }
       } finally {
-        if (nextUrl) URL.revokeObjectURL(nextUrl);
-        setTimeout(refresh, delay);
+        setTimeout(refresh, state === 'running' || pending || pendingCommand ? 80 : 500);
       }
     }
 
