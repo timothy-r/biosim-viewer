@@ -53,6 +53,7 @@
     <div class="controls" role="group" aria-label="Simulation controls">
       <button type="button" data-action="start" disabled>Start</button>
       <button type="button" data-action="pause" disabled>Pause</button>
+      <button type="button" data-action="step" disabled>Step once</button>
       <button type="button" data-action="restart" disabled>Restart</button>
     </div>
     <p id="control-error" role="alert" hidden></p>
@@ -75,12 +76,13 @@
     const availableActions = {
       idle: ['start'],
       running: ['pause', 'restart'],
-      paused: ['start', 'restart'],
+      paused: ['start', 'step', 'restart'],
       finished: ['start', 'restart'],
       failed: ['start', 'restart'],
     };
     let state;
     let pending = false;
+    let stepPending = false;
     let controlVersion = 0;
     let shownFrameUrl;
 
@@ -92,11 +94,15 @@
       const actions = availableActions[state] ?? [];
       startButton.textContent = state === 'paused' ? 'Resume' : 'Start';
       for (const button of buttons) {
-        button.disabled = pending || !actions.includes(button.dataset.action);
+        button.disabled = pending || stepPending || !actions.includes(button.dataset.action);
       }
     }
 
     function updateStatus(frameStatus) {
+      if (stepPending) {
+        setStatus('Stepping…');
+        return;
+      }
       if (state === 'running') {
         if (!frameStatus?.frame) setStatus('Waiting for the first frame');
         else if (Date.now() - Date.parse(frameStatus.updatedAt) > staleAfterMs) setStatus('No new frames');
@@ -122,8 +128,11 @@
           headers: { 'X-BioSim-Control': '1' },
         });
         if (!response.ok) throw new Error('Control request failed');
-        ({ state } = await response.json());
-        updateStatus();
+        const control = await response.json();
+        state = control.state;
+        stepPending = control.pendingCommand === 'step';
+        const frameStatus = action === 'step' ? await refreshFrame(controlVersion).catch(() => undefined) : undefined;
+        updateStatus(frameStatus);
       } catch {
         errorMessage.textContent = 'Could not send the simulation command. Try again.';
         errorMessage.hidden = false;
@@ -137,10 +146,11 @@
       button.addEventListener('click', () => sendAction(button.dataset.action));
     }
 
-    async function refreshFrame() {
+    async function refreshFrame(version) {
       const response = await fetch('/frames/status.json', { cache: 'no-store' });
       if (!response.ok) return;
       const status = await response.json();
+      if (version !== controlVersion) return;
       const stats = status.generationStats;
       generationStats.hidden = !stats;
       if (stats) {
@@ -152,6 +162,7 @@
         const next = new Image();
         next.src = status.frame.url;
         await next.decode();
+        if (version !== controlVersion) return;
         display.src = next.src;
         display.hidden = false;
         position.textContent = `Generation ${status.frame.generation} · Step ${status.frame.step}`;
@@ -169,16 +180,26 @@
             const response = await fetch(endpoint, { cache: 'no-store' });
             if (!response.ok) throw new Error('Controls unavailable');
             const control = await response.json();
-            if (version === controlVersion) state = control.state;
+            if (version === controlVersion) {
+              state = control.state;
+              stepPending = control.pendingCommand === 'step';
+            }
           } catch {
-            if (version === controlVersion) state = undefined;
+            if (version === controlVersion) {
+              state = undefined;
+              stepPending = false;
+            }
           }
-          updateControls();
         }
-        const frameStatus = await refreshFrame().catch(() => undefined);
-        if (!pending && version === controlVersion) updateStatus(frameStatus);
+        if (!pending && version === controlVersion) {
+          const frameStatus = await refreshFrame(version).catch(() => undefined);
+          if (!pending && version === controlVersion) {
+            updateControls();
+            updateStatus(frameStatus);
+          }
+        }
       } finally {
-        setTimeout(refresh, state === 'running' || pending ? 80 : 500);
+        setTimeout(refresh, state === 'running' || pending || stepPending ? 80 : 500);
       }
     }
 
