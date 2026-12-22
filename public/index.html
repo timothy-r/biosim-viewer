@@ -151,6 +151,10 @@
       pendingCommand = control.pendingCommand;
       settingsChange = control.settingsChange;
       settingsError = control.settingsError;
+      if (control.restartError) {
+        errorMessage.textContent = control.restartError;
+        errorMessage.hidden = false;
+      }
       if (pendingCommand !== 'settings') submittedSettings = undefined;
     }
 
@@ -186,6 +190,10 @@
     }
 
     function updateStatus(frameStatus) {
+      if (pendingCommand === 'restart') {
+        setStatus('Restarting…');
+        return;
+      }
       if (pendingCommand) {
         if (pendingCommand === 'stop' || pendingCommand === 'step') {
           setStatus(pendingCommand === 'stop' ? 'Stopping…' : 'Stepping…');
