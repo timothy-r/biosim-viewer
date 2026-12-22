@@ -54,6 +54,7 @@
       <button type="button" data-action="start" disabled>Start</button>
       <button type="button" data-action="pause" disabled>Pause</button>
       <button type="button" data-action="step" disabled>Step once</button>
+      <button type="button" data-action="stop" disabled>Stop</button>
       <button type="button" data-action="restart" disabled>Restart</button>
     </div>
     <p id="control-error" role="alert" hidden></p>
@@ -75,14 +76,15 @@
     const endpoint = '/api/simulation';
     const availableActions = {
       idle: ['start'],
-      running: ['pause', 'restart'],
-      paused: ['start', 'step', 'restart'],
+      running: ['pause', 'stop', 'restart'],
+      paused: ['start', 'step', 'stop', 'restart'],
+      stopped: ['start', 'restart'],
       finished: ['start', 'restart'],
       failed: ['start', 'restart'],
     };
     let state;
     let pending = false;
-    let stepPending = false;
+    let pendingCommand;
     let controlVersion = 0;
     let shownFrameUrl;
 
@@ -94,13 +96,13 @@
       const actions = availableActions[state] ?? [];
       startButton.textContent = state === 'paused' ? 'Resume' : 'Start';
       for (const button of buttons) {
-        button.disabled = pending || stepPending || !actions.includes(button.dataset.action);
+        button.disabled = pending || Boolean(pendingCommand) || !actions.includes(button.dataset.action);
       }
     }
 
     function updateStatus(frameStatus) {
-      if (stepPending) {
-        setStatus('Stepping…');
+      if (pendingCommand) {
+        setStatus(pendingCommand === 'stop' ? 'Stopping…' : 'Stepping…');
         return;
       }
       if (state === 'running') {
@@ -112,6 +114,7 @@
       setStatus({
         idle: 'Ready to start',
         paused: 'Paused',
+        stopped: 'Stopped',
         finished: 'Finished',
         failed: 'Simulation failed',
       }[state] ?? 'Simulation controls unavailable');
@@ -130,8 +133,9 @@
         if (!response.ok) throw new Error('Control request failed');
         const control = await response.json();
         state = control.state;
-        stepPending = control.pendingCommand === 'step';
-        const frameStatus = action === 'step' ? await refreshFrame(controlVersion).catch(() => undefined) : undefined;
+        pendingCommand = control.pendingCommand;
+        const frameStatus = action === 'step' || action === 'stop'
+          ? await refreshFrame(controlVersion).catch(() => undefined) : undefined;
         updateStatus(frameStatus);
       } catch {
         errorMessage.textContent = 'Could not send the simulation command. Try again.';
@@ -182,12 +186,12 @@
             const control = await response.json();
             if (version === controlVersion) {
               state = control.state;
-              stepPending = control.pendingCommand === 'step';
+              pendingCommand = control.pendingCommand;
             }
           } catch {
             if (version === controlVersion) {
               state = undefined;
-              stepPending = false;
+              pendingCommand = undefined;
             }
           }
         }
@@ -199,7 +203,7 @@
           }
         }
       } finally {
-        setTimeout(refresh, state === 'running' || pending || stepPending ? 80 : 500);
+        setTimeout(refresh, state === 'running' || pending || pendingCommand ? 80 : 500);
       }
     }
 
